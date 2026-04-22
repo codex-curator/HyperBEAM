@@ -16,6 +16,7 @@
 %%% Lua environment, except for the `install/3' function, which is used to
 %%% install the library in the first place.
 -export([get/3, resolve/3, set/3, event/3, install/3]).
+-export([make_table_meta/2]).
 -include("include/hb.hrl").
 
 %%% The set of devices that must be included in the device sandbox for an
@@ -77,8 +78,7 @@ install(Base, State, Opts) ->
             dev_lua:encode(BaseAOTable, Opts),
             State
         ),
-    {
-        ok,
+    State3 = 
         lists:foldl(
             fun(FuncName, StateIn) ->
                 {ok, StateOut} =
@@ -115,8 +115,151 @@ install(Base, State, Opts) ->
                 FuncName /= module_info,
                 FuncName /= ?FUNCTION_NAME
             ]
-        )
-    }.
+        ),
+    % Install a type-level metatable for all luerl tables so that any table
+    % created in Lua routes reads through hb_ao:get and writes through hb_ao:set.
+    % Per-table metatables (set by encode_proxy) take precedence.
+    GetFun =
+        fun([RawTable, Key], S) ->
+            Table = dev_lua:decode(luerl:decode(RawTable, S), Opts),
+            ?event(debug_lua_getindex, {global_get, {table, Table}, {key, Key}}),
+            case hb_ao:get(Key, Table, Opts) of
+                not_found -> 
+                    ?event(
+                        debug_lua_getindex,
+                        {global_get_not_found, {key, Key}}
+                    ),
+                    {[nil], S};
+                R ->
+                    ?event(
+                        debug_lua_getindex,
+                        {global_get_found, {key, Key}, {result, R}}
+                    ),
+                    {Encoded, S2} = dev_lua:encode_value(R, S, Opts),
+                    {[Encoded], S2}
+            end
+        end,
+    SetFun =
+        fun([RawTable, Key, Value], S) ->
+            Table = dev_lua:decode(luerl:decode(RawTable, S), Opts),
+            DecodedValue = dev_lua:decode(luerl:decode(Value, S), Opts),
+            ?event(
+                debug_lua_setindex,
+                {global_set,{table, Table}, {key, Key}, {value, DecodedValue}}
+            ),
+            SetResult =
+                hb_cache:ensure_all_loaded(
+                    hb_ao:set(Table, #{ Key => DecodedValue }, Opts),
+                    Opts
+                ),
+            ?event(debug_lua_setindex, {set_result, {set_result, SetResult}}),
+            %% Clear all data keys from the table (preserving the metatable ref)
+            %% then write SetResult entries using raw writes
+            S1 =
+                luerl_heap:upd_table(
+                    RawTable,
+                    fun({table, _A, _D, Meta}) ->
+                        {table, array:new([{default, nil}]), ttdict:new(), Meta}
+                    end,
+                    S
+                ),
+            ?event(debug_lua_setindex, {updated_table, {updated_table, S1}}),
+            S2 = 
+                maps:fold(
+                    fun(K, V, SAcc) ->
+                        {EncodedV, SAcc2} = dev_lua:encode_value(V, SAcc, Opts),
+                        luerl_heap:raw_set_table_key(RawTable, K, EncodedV, SAcc2)
+                    end,
+                    S1,
+                    SetResult
+                ),
+            ?event(debug_lua_setindex, {done_set_result_encoded}),
+            {[], S2}
+        end,
+    {GetRef, State4} = luerl:encode(GetFun, State3),
+    {SetRef, State5} = luerl:encode(SetFun, State4),
+    {MetaRef, State6} =
+        luerl_heap:alloc_table(
+            [{<<"__index">>, GetRef}, {<<"__newindex">>, SetRef}],
+            State5
+        ),
+    %% We want to remove the custom metatable from lua-reserved util tables.
+    {EmptyMeta, State7} = luerl_heap:alloc_table([], State6),
+    GRef = luerl_heap:get_global(State7),
+    State8 = luerl_heap:set_metatable(GRef, EmptyMeta, State7),
+    StdTables = 
+        [
+            <<"ao">>, <<"string">>, <<"table">>, <<"math">>, <<"os">>,
+            <<"io">>, <<"package">>, <<"coroutine">>, <<"state">>
+        ],
+    State9 = 
+        lists:foldl(
+            fun(Name, SAcc) ->
+                case luerl_heap:raw_get_table_key(GRef, Name, SAcc) of
+                    nil -> SAcc;
+                    Tref when is_tuple(Tref), element(1, Tref) =:= tref ->
+                        luerl_heap:set_metatable(Tref, EmptyMeta, SAcc);
+                    _ -> SAcc
+                end
+            end,
+            State8,
+            StdTables
+        ),
+    {ok, luerl_heap:set_table_type_meta(MetaRef, State9)}.
+
+%% @doc Build the __index/__newindex metatable for a luerl state without
+%% allocating or populating the table itself. Used to inject hb_ao:get and
+%% hb_ao:set into the Lua environment, for all gets and sets using the 
+%% lua metatable (__index/__newindex).
+make_table_meta(St0, Opts) ->
+    GetFun =
+        fun([RawTable, Key], S) ->
+            Table = dev_lua:decode(luerl:decode(RawTable, S), Opts),
+            case hb_ao:get(Key, Table, Opts) of
+                not_found ->
+                    {[nil], S};
+                R ->
+                    {Encoded, S2} = dev_lua:encode_value(R, S, Opts),
+                    {[Encoded], S2}
+            end
+        end,
+    SetFun =
+        fun([RawTable, Key, RawValue], S) ->
+            Table = dev_lua:decode(luerl:decode(RawTable, S), Opts),
+            Value = dev_lua:decode(luerl:decode(RawValue, S), Opts),
+            SetResult =
+                hb_cache:ensure_all_loaded(
+                    hb_ao:set(Table, #{ Key => Value }, Opts),
+                    Opts
+                ),
+            %% Clear all data keys from the table (preserving the metatable ref)
+            %% then write SetResult entries using raw writes to bypass __newindex.
+            S1 =
+                luerl_heap:upd_table(
+                    RawTable,
+                    fun({table, _A, _D, Meta}) ->
+                        {table, array:new([{default, nil}]), ttdict:new(), Meta}
+                    end,
+                    S
+                ),
+            S2 =
+                maps:fold(
+                    fun(K, V, SAcc) ->
+                        {EncodedV, SAcc2} = dev_lua:encode_value(V, SAcc, Opts),
+                        luerl_heap:raw_set_table_key(RawTable, K, EncodedV, SAcc2)
+                    end,
+                    S1,
+                    SetResult
+                ),
+            ?event(debug_lua, {set_result_encoded}),
+            {[], S2}
+        end,
+    {GetFunRef, St1} = luerl:encode(GetFun, St0),
+    {SetFunRef, St2} = luerl:encode(SetFun, St1),
+    luerl_heap:alloc_table(
+        [{<<"__index">>, GetFunRef}, {<<"__newindex">>, SetFunRef}],
+        St2
+    ).
 
 %% @doc Helper function for returning a result from a Lua function.
 return(Result, ExecState, Opts) ->
